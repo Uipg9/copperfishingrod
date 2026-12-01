@@ -9,10 +9,13 @@ import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContex
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.projectile.FishingHook;
+import net.minecraft.world.item.enchantment.Enchantment;
+import net.minecraft.world.item.enchantment.Enchantments;
 
 /**
  * In-game test: casts the copper rod into water with a real right-click and checks the hook stays
@@ -68,11 +71,19 @@ public class CopperfishingrodClientGameTest implements FabricClientGameTest {
 			pass("cast stays out with Lure I");
 			context.takeScreenshot("cast");
 
-			boolean inWater = world.getServer().computeOnServer(server -> {
-				FishingHook hook = server.getPlayerList().getPlayers().getFirst().fishing;
-				return hook != null && hook.isInWater();
-			});
-			expect(inWater, "hook should be floating in water");
+			// A BOBBING hook oscillates across the surface and isInWater() is false on ticks where its
+			// shrunk box is above the water, so poll instead of sampling a single tick.
+			boolean inWater = false;
+			for (int tick = 0; tick < 40 && !inWater; tick++) {
+				inWater = world.getServer().computeOnServer(server -> {
+					FishingHook hook = server.getPlayerList().getPlayers().getFirst().fishing;
+					return hook != null && !hook.isRemoved() && hook.isInWater();
+				});
+				if (!inWater) {
+					context.waitTicks(1);
+				}
+			}
+			expect(inWater, "hook should be floating in water (never in water over 40 ticks)");
 			pass("hook in water");
 
 			// Reel in: hook gone.
@@ -83,7 +94,57 @@ public class CopperfishingrodClientGameTest implements FabricClientGameTest {
 			expect(reeled, "hook should be gone after reeling in");
 			pass("reel in");
 			context.takeScreenshot("reeled");
+
+			// The lure mixin must not leak onto the vanilla rod, and real Lure stacks up to the Lure III cap.
+			int vanillaLure = castAndReadLure(context, world, "minecraft:fishing_rod", 0);
+			expect(vanillaLure == 0, "unenchanted vanilla rod should have lureSpeed 0, was " + vanillaLure);
+			pass("vanilla rod untouched");
+			int lureII = castAndReadLure(context, world, "copperfishingrod:copper_fishing_rod", 2);
+			expect(lureII == 300, "copper rod + Lure II should have lureSpeed 300, was " + lureII);
+			pass("copper rod + Lure II");
+			int lureIII = castAndReadLure(context, world, "copperfishingrod:copper_fishing_rod", 3);
+			expect(lureIII == 300, "copper rod + Lure III should stay capped at 300, was " + lureIII);
+			pass("copper rod + Lure III capped");
+
+			// Offhand rod: shouldStopFishing must accept the copper rod in either hand.
+			world.getServer().runCommand("item replace entity @p weapon.mainhand with minecraft:air");
+			world.getServer().runCommand("item replace entity @p weapon.offhand with copperfishingrod:copper_fishing_rod");
+			context.waitTicks(10);
+			context.getInput().pressKey(options -> options.keyUse);
+			context.waitTicks(60);
+			boolean offhandAlive = world.getServer().computeOnServer(server -> {
+				FishingHook hook = server.getPlayerList().getPlayers().getFirst().fishing;
+				return hook != null && !hook.isRemoved();
+			});
+			expect(offhandAlive, "hook cast from the offhand copper rod should stay out");
+			pass("offhand cast stays out");
+			context.getInput().pressKey(options -> options.keyUse);
+			context.waitTicks(10);
+			world.getServer().runCommand("item replace entity @p weapon.offhand with minecraft:air");
 		}
+	}
+
+	/** Puts {@code item} (with Lure at {@code lure}, 0 = none) in the main hand, casts, reads lureSpeed, reels in. */
+	private static int castAndReadLure(ClientGameTestContext context, TestSingleplayerContext world, String item, int lure) {
+		world.getServer().runCommand("item replace entity @p weapon.mainhand with " + item);
+		if (lure > 0) {
+			world.getServer().runOnServer(server -> {
+				Holder<Enchantment> holder = server.registryAccess().lookupOrThrow(Registries.ENCHANTMENT)
+					.getOrThrow(Enchantments.LURE);
+				server.getPlayerList().getPlayers().getFirst().getMainHandItem().enchant(holder, lure);
+			});
+		}
+		context.waitTicks(10);
+		context.getInput().pressKey(options -> options.keyUse);
+		context.waitTicks(10);
+		int lureSpeed = world.getServer().computeOnServer(server -> {
+			FishingHook hook = server.getPlayerList().getPlayers().getFirst().fishing;
+			return hook == null || hook.isRemoved() ? -1 : readLureSpeed(hook);
+		});
+		expect(lureSpeed != -1, item + " (Lure " + lure + "): hook despawned or was never cast");
+		context.getInput().pressKey(options -> options.keyUse);
+		context.waitTicks(10);
+		return lureSpeed;
 	}
 
 	private static int readLureSpeed(FishingHook hook) {

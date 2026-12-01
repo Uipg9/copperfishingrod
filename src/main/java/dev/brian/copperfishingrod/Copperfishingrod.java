@@ -18,6 +18,7 @@ public class Copperfishingrod implements ModInitializer {
 	@Override
 	public void onInitialize() {
 
+		ModConfig.initialize();
 		ModItems.initialize();
 	}
 
